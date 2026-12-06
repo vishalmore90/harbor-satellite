@@ -651,12 +651,18 @@ func (s *Server) SyncSatellite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	const defaultHeartbeatInterval = 5 * time.Minute
+
 	if robotAcc.RobotExpiry.Valid {
-		duration, err := time.ParseDuration(strings.TrimPrefix(normalizedInterval, "@every "))
-		if err != nil {
-			log.Printf("Invalid heartbeat interval %q: %v", req.StateReportInterval, err)
-			HandleAppError(w, &AppError{Message: "invalid heartbeat interval format", Code: http.StatusBadRequest})
-			return
+		duration := defaultHeartbeatInterval
+		if normalizedInterval != "" {
+			var err error
+			duration, err = time.ParseDuration(strings.TrimPrefix(normalizedInterval, "@every "))
+			if err != nil {
+				log.Printf("Invalid heartbeat interval %q: %v", req.StateReportInterval, err)
+				HandleAppError(w, &AppError{Message: "invalid heartbeat interval format", Code: http.StatusBadRequest})
+				return
+			}
 		}
 
 		// Basically checks whether the robot expires before the 2nd state sync from now
