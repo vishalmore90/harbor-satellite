@@ -23,6 +23,7 @@ type SpiffeZtrProcess struct {
 	Done         chan struct{}
 	cm           *config.ConfigManager
 	spiffeClient *spiffe.Client
+	registerFunc func(ctx context.Context, log *zerolog.Logger) (string, config.StateConfig, error)
 }
 
 func NewSpiffeZtrProcess(cm *config.ConfigManager) (*SpiffeZtrProcess, error) {
@@ -62,21 +63,24 @@ func (s *SpiffeZtrProcess) Execute(ctx context.Context) error {
 	}
 	log.Info().Msg("Executing SPIFFE-based ZTR process")
 
-	if err := s.spiffeClient.Connect(ctx); err != nil {
-		log.Error().Err(err).Msg("Failed to connect to SPIRE agent")
-		return fmt.Errorf("connect to SPIRE agent: %w", err)
-	}
+	gcURL := s.cm.ResolveGroundControlURL()
+	audit := logger.AuditFromContext(ctx)
 
-	spiffeID, err := s.spiffeClient.GetSPIFFEID()
+	spiffeID, stateConfig, err := s.performSPIFFERegistration(ctx, &log)
 	if err != nil {
-		log.Error().Err(err).Msg("Failed to get SPIFFE ID")
-		return fmt.Errorf("get SPIFFE ID: %w", err)
-	}
-	log.Info().Str("spiffe_id", spiffeID.String()).Msg("Obtained SPIFFE identity")
-
-	stateConfig, err := s.registerWithSPIFFE(ctx, &log)
-	if err != nil {
-		log.Error().Err(err).Msg("Failed to register satellite via SPIFFE")
+		audit.Log(logger.AuditEvent{
+			Operation:    logger.OpRegister,
+			ResourceType: logger.ResSatellite,
+			Outcome:      logger.OutcomeFailure,
+			Actor:        spiffeID,
+			ActorType:    logger.ActorSatellite,
+			Reason:       logger.ReasonRegistrationFailed,
+			Details: map[string]any{
+				"error":              err.Error(),
+				"flow":               "spiffe_ztr",
+				"ground_control_url": gcURL,
+			},
+		})
 		return err
 	}
 
@@ -85,7 +89,29 @@ func (s *SpiffeZtrProcess) Execute(ctx context.Context) error {
 		stateConfig.RegistryCredentials.URL == "" ||
 		stateConfig.StateURL == "" {
 		log.Error().Msg("Invalid state auth config received")
+		audit.Log(logger.AuditEvent{
+			Operation:    logger.OpRegister,
+			ResourceType: logger.ResSatellite,
+			Outcome:      logger.OutcomeFailure,
+			Actor:        spiffeID,
+			ActorType:    logger.ActorSatellite,
+			Reason:       logger.ReasonInvalidStateAuthConfig,
+			Details: map[string]any{
+				"flow":               "spiffe_ztr",
+				"ground_control_url": gcURL,
+			},
+		})
 		return errors.New("invalid state auth config received")
+	}
+
+	// Override Harbor registry URLs if --harbor-registry-url is set
+	if override := s.cm.GetHarborRegistryURL(); override != "" {
+		stateConfig, err = config.ApplyHarborRegistryOverride(stateConfig, override)
+		if err != nil {
+			log.Error().Err(err).Msg("Failed to apply harbor registry URL override")
+			return err
+		}
+		log.Info().Str("override", override).Msg("Applied harbor registry URL override")
 	}
 
 	s.cm.With(config.SetStateConfig(stateConfig))
@@ -94,10 +120,48 @@ func (s *SpiffeZtrProcess) Execute(ctx context.Context) error {
 		return fmt.Errorf("write config: %w", err)
 	}
 
+	audit.Log(logger.AuditEvent{
+		Operation:    logger.OpRegister,
+		ResourceType: logger.ResSatellite,
+		Outcome:      logger.OutcomeSuccess,
+		Actor:        spiffeID,
+		ActorType:    logger.ActorSatellite,
+		Details: map[string]any{
+			"flow":               "spiffe_ztr",
+			"ground_control_url": gcURL,
+		},
+	})
+
 	log.Info().Msg("SPIFFE-based ZTR completed successfully")
 	close(s.Done)
 
 	return nil
+}
+
+func (s *SpiffeZtrProcess) performSPIFFERegistration(ctx context.Context, log *zerolog.Logger) (string, config.StateConfig, error) {
+	if s.registerFunc != nil {
+		return s.registerFunc(ctx, log)
+	}
+
+	if err := s.spiffeClient.Connect(ctx); err != nil {
+		log.Error().Err(err).Msg("Failed to connect to SPIRE agent")
+		return "", config.StateConfig{}, fmt.Errorf("connect to SPIRE agent: %w", err)
+	}
+
+	spiffeID, err := s.spiffeClient.GetSPIFFEID()
+	if err != nil {
+		log.Error().Err(err).Msg("Failed to get SPIFFE ID")
+		return "", config.StateConfig{}, fmt.Errorf("get SPIFFE ID: %w", err)
+	}
+	log.Info().Str("spiffe_id", spiffeID.String()).Msg("Obtained SPIFFE identity")
+
+	stateConfig, err := s.registerWithSPIFFE(ctx, log)
+	if err != nil {
+		log.Error().Err(err).Msg("Failed to register satellite via SPIFFE")
+		return spiffeID.String(), config.StateConfig{}, err
+	}
+
+	return spiffeID.String(), stateConfig, nil
 }
 
 func (s *SpiffeZtrProcess) registerWithSPIFFE(ctx context.Context, log *zerolog.Logger) (config.StateConfig, error) {
